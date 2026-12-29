@@ -1,0 +1,8 @@
+outputs/
+checkpoints/
+__pycache__/
+*.pyc
+gpu/vk_probe
+*.gguf
+*.log
+*.bak

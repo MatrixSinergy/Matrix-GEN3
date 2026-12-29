@@ -1,0 +1,238 @@
+diff --git a/examples/training/finetune-lora.cpp b/examples/training/finetune-lora.cpp
+index 394df7d..6b191fb 100644
+--- a/examples/training/finetune-lora.cpp
++++ b/examples/training/finetune-lora.cpp
+@@ -4,6 +4,7 @@
+ #include "log.h"
+ #include "llama.h"
+ #include "ggml-backend.h"
++#include "gguf.h"
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -88,7 +89,7 @@ static const char * lora_lr_scheduler_type_to_cstr(lora_lr_schedule_type type) {
+ static float lora_scheduler_lr_for_step(const lora_lr_scheduler_state & state, int64_t step) {
+ 
+     if (state.total_steps <= 0) {
+-        return std::max(state.lr_init, 0.0f);
++        return std::max(state.lr_init, 1e-8f);
+     }
+ 
+     const int64_t clamped_step = std::min<int64_t>(std::max<int64_t>(step, 0), state.total_steps);
+@@ -97,7 +98,7 @@ static float lora_scheduler_lr_for_step(const lora_lr_scheduler_state & state, i
+     if (warmup_steps > 0 && clamped_step < warmup_steps) {
+         const float warmup_progress = static_cast<float>(clamped_step) / static_cast<float>(warmup_steps);
+         const float lr = state.lr_init * warmup_progress;
+-        return std::max(lr, 0.0f);
++        return std::max(lr, 1e-8f);
+     }
+ 
+     const int64_t adjusted_step = clamped_step - warmup_steps;
+@@ -125,7 +126,7 @@ static float lora_scheduler_lr_for_step(const lora_lr_scheduler_state & state, i
+         }
+     }
+ 
+-    return std::max(lr, 0.0f);
++    return std::max(lr, 1e-8f);
+ }
+ 
+ static struct ggml_opt_optimizer_params lora_scheduler_get_optimizer_params(void * userdata) {
+@@ -636,17 +637,102 @@ static bool parse_finetune_args(int& argc, char** argv, finetune_params& ft_para
+     return true;
+ }
+ 
++static int verify_saved_lora_gguf(const std::string & path, bool require_nonzero_lora_b) {
++    struct ggml_context * ctx_data = nullptr;
++    struct gguf_init_params gparams = { false, &ctx_data, false };
++    struct gguf_context * gctx = gguf_init_from_file(path.c_str(), gparams);
++    if (!gctx || !ctx_data) {
++        LOG_ERR("LoRA integrity check FAILED: cannot read GGUF %s\n", path.c_str());
++        if (ctx_data) ggml_free(ctx_data);
++        if (gctx) gguf_free(gctx);
++        return 1;
++    }
++    int64_t total_vals = 0, bad_vals = 0, lora_b_cnt = 0;
++    float lora_b_max = 0.0f;
++    for (struct ggml_tensor * t = ggml_get_first_tensor(ctx_data); t != nullptr; t = ggml_get_next_tensor(ctx_data, t)) {
++        const int64_t n = ggml_nelements(t);
++        const bool is_lora_b = (std::strstr(t->name, "lora_b") != nullptr);
++        if (t->type == GGML_TYPE_F32) {
++            const float * d = static_cast<const float *>(t->data);
++            for (int64_t i = 0; i < n; ++i) {
++                const float v = d[i];
++                if (!std::isfinite(v)) bad_vals++;
++                else if (is_lora_b) { const float av = std::fabs(v); if (av > lora_b_max) lora_b_max = av; }
++            }
++            total_vals += n;
++            if (is_lora_b) lora_b_cnt += n;
++        } else if (t->type == GGML_TYPE_F16) {
++            const ggml_fp16_t * d = static_cast<const ggml_fp16_t *>(t->data);
++            for (int64_t i = 0; i < n; ++i) {
++                const float v = ggml_fp16_to_fp32(d[i]);
++                if (!std::isfinite(v)) bad_vals++;
++                else if (is_lora_b) { const float av = std::fabs(v); if (av > lora_b_max) lora_b_max = av; }
++            }
++            total_vals += n;
++            if (is_lora_b) lora_b_cnt += n;
++        }
++    }
++    ggml_free(ctx_data);
++    gguf_free(gctx);
++    LOG_INF("LoRA integrity check: params=%" PRId64 " nan_or_inf=%" PRId64 " lora_b_max=%.6f\n",
++            total_vals, bad_vals, lora_b_max);
++    if (bad_vals > 0) {
++        LOG_ERR("LoRA integrity check FAILED: %" PRId64 " NaN/Inf values detected; removing corrupt adapter %s\n",
++                bad_vals, path.c_str());
++        std::error_code ec;
++        std::filesystem::remove(path, ec);
++        return 2;
++    }
++    if (require_nonzero_lora_b && lora_b_cnt > 0 && !(lora_b_max > 0.0f)) {
++        LOG_ERR("LoRA integrity check FAILED: lora_b_max == 0.0 (no gradients received)\n");
++        return 3;
++    }
++    LOG_INF("LoRA integrity check: PASS\n");
++    return 0;
++}
++
+ int main(int argc, char ** argv) {
+     common_params params;
+     finetune_params ft_params;
+ 
+     params.escape = false;
++
++    bool has_fit = false, has_op_offload = false, has_ngl = false;
++    bool has_c = false, has_b = false, has_ub = false;
++    bool has_t = false, has_tb = false, has_ot = false;
++    for (int i = 1; i < argc; ++i) {
++        const char * a = argv[i];
++        if (strcmp(a, "-fit") == 0 || strcmp(a, "--fit") == 0) has_fit = true;
++        else if (strcmp(a, "--op-offload") == 0 || strcmp(a, "--no-op-offload") == 0) has_op_offload = true;
++        else if (strcmp(a, "-ngl") == 0 || strcmp(a, "--gpu-layers") == 0 || strcmp(a, "--n-gpu-layers") == 0) has_ngl = true;
++        else if (strcmp(a, "-c") == 0 || strcmp(a, "--ctx-size") == 0) has_c = true;
++        else if (strcmp(a, "-b") == 0 || strcmp(a, "--batch-size") == 0) has_b = true;
++        else if (strcmp(a, "-ub") == 0 || strcmp(a, "--ubatch-size") == 0) has_ub = true;
++        else if (strcmp(a, "-t") == 0 || strcmp(a, "--threads") == 0) has_t = true;
++        else if (strcmp(a, "-tb") == 0 || strcmp(a, "--threads-batch") == 0) has_tb = true;
++        else if (strcmp(a, "-ot") == 0 || strcmp(a, "--override-tensor") == 0) has_ot = true;
++    }
++    if (!has_ot) {
++        setenv("LLAMA_ARG_OVERRIDE_TENSOR", "output.weight=CPU", 0);
++    }
++
+     parse_finetune_args(argc, argv, ft_params);
+ 
+     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_PERPLEXITY)) {
+         return 1;
+     }
+ 
++    if (!has_fit) params.fit_params = false;
++    if (!has_op_offload) params.no_op_offload = true;
++    if (!has_ngl) params.n_gpu_layers = 99;
++    if (!has_c) params.n_ctx = 256;
++    if (params.n_ctx > 0) {
++        if (!has_b || params.n_batch != params.n_ctx) params.n_batch = params.n_ctx;
++        if (!has_ub || params.n_ubatch != params.n_ctx) params.n_ubatch = params.n_ctx;
++    }
++    if (!has_t) params.cpuparams.n_threads = 6;
++    if (!has_tb) params.cpuparams_batch.n_threads = 6;
++
+     lora_lr_schedule_type scheduler_type;
+     if (!lora_lr_scheduler_type_from_string(ft_params.lr_scheduler, scheduler_type)) {
+         LOG_ERR("Unknown learning rate scheduler: %s (expected: constant, cosine, linear)\n", ft_params.lr_scheduler.c_str());
+@@ -671,6 +757,11 @@ int main(int argc, char ** argv) {
+     }
+     const bool scheduler_uses_lr_min = scheduler_type == lora_lr_schedule_type::COSINE ||
+                                        scheduler_type == lora_lr_schedule_type::LINEAR;
++    if (scheduler_uses_lr_min && ft_params.lr_min <= 0.0f) {
++        ft_params.lr_min = std::min(1e-6f, ft_params.learning_rate * 0.1f);
++        LOG_INF("Auto-setting lr-min=%.4e for %s scheduler\n",
++                ft_params.lr_min, lora_lr_scheduler_type_to_cstr(scheduler_type));
++    }
+     if (scheduler_uses_lr_min && ft_params.lr_min > ft_params.learning_rate) {
+         LOG_ERR("For %s scheduler lr-min (%.4e) cannot exceed learning-rate (%.4e)\n",
+                 lora_lr_scheduler_type_to_cstr(scheduler_type), ft_params.lr_min, ft_params.learning_rate);
+@@ -995,6 +1086,7 @@ int main(int argc, char ** argv) {
+         LOG_INF("Saving new lora adapter: %s\n", adapter_filename.c_str());
+     }
+ 
++    int exit_code = 1;
+     if (trained_adapter) {
+         if (llama_lora_save_adapter(trained_adapter, adapter_filename.c_str(), model)) {
+             std::ifstream adapter_file(adapter_filename, std::ios::binary | std::ios::ate);
+@@ -1004,6 +1096,7 @@ int main(int argc, char ** argv) {
+                         adapter_filename.c_str(), adapter_size / (1024.0 * 1024.0));
+                 adapter_file.close();
+             }
++            exit_code = verify_saved_lora_gguf(adapter_filename, ft_params.num_epochs > 0 && !has_existing_lora);
+         } else {
+             LOG_ERR("Failed to save LoRA adapter\n");
+         }
+@@ -1013,5 +1106,5 @@ int main(int argc, char ** argv) {
+ 
+     llama_backend_free();
+ 
+-    return 0;
++    return exit_code;
+ }
+diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
+index 79582fb..28aa00c 100644
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -180,6 +180,17 @@ if (Vulkan_FOUND)
+     )
+ 
+     target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
++    if (EXISTS "/system/lib64/libvulkan.so")
++        set_target_properties(Vulkan::Vulkan PROPERTIES IMPORTED_LOCATION "/system/lib64/libvulkan.so")
++        set_target_properties(ggml-vulkan PROPERTIES
++            BUILD_RPATH "/system/lib64;/data/data/com.termux/files/usr/lib"
++            INSTALL_RPATH "/system/lib64;/data/data/com.termux/files/usr/lib"
++        )
++        add_custom_command(TARGET ggml-vulkan POST_BUILD
++            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/fix_android_runpath.py" "$<TARGET_FILE:ggml-vulkan>"
++            VERBATIM
++        )
++    endif()
+     if (TARGET SPIRV-Headers::SPIRV-Headers)
+         # SPIRV-Headers is only needed to compile ggml-vulkan.cpp. As a static
+         # lib, a plain PRIVATE link would leak into the installed ggml-targets
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b6f0289..d44b9e4 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -6280,6 +6280,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+             // on Adreno GPUs, so we need to tile larger operations.
+             device->tiling_threshold = descriptor_buffer_props.descriptorBufferAddressSpaceSize;
+         }
++        if (device->tiling_threshold == 0 && device->vendor_id == VK_VENDOR_ID_QUALCOMM && getenv("GGML_VK_TILING_DISABLE") == nullptr) { device->tiling_threshold = 64ULL * 1024 * 1024; }
+         device->uma = device->properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
+         device->rebar = ggml_vk_has_rebar(device->physical_device);
+         if (sm_builtins) {
+@@ -6327,7 +6328,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+                                 (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote);
+ 
+         // Submit at least every 100 nodes, in case there are workloads without as much matmul.
+-        device->max_nodes_per_submit = 100;
++        device->max_nodes_per_submit = (device->vendor_id == VK_VENDOR_ID_QUALCOMM) ? 16 : 100;
+         const char* GGML_VK_MAX_NODES_PER_SUBMIT = getenv("GGML_VK_MAX_NODES_PER_SUBMIT");
+         if (GGML_VK_MAX_NODES_PER_SUBMIT != nullptr) {
+             uint32_t max_nodes_per_submit = std::stoul(GGML_VK_MAX_NODES_PER_SUBMIT);
+@@ -7149,7 +7150,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         device->idx = idx;
+ 
+-        device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
++        device->serialize_submissions = (getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr) ? (strcmp(getenv("GGML_VK_SERIALIZE_SUBMISSIONS"), "0") != 0) : (device->vendor_id == VK_VENDOR_ID_QUALCOMM);
+ 
+         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr ||
+                                  device->vendor_id == VK_VENDOR_ID_QUALCOMM;
+@@ -9489,7 +9490,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+ 
+     const uint64_t d_buf_offset = dst_override ? 0 : vk_tensor_offset(dst) + dst->view_offs;
+ 
+-    bool do_tiling = ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM &&
++    bool do_tiling = ctx->device->tiling_threshold > 0 && ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM &&
+         (ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1) &&
+         (x_sz + y_sz + d_sz >= ctx->device->tiling_threshold);
+ 
